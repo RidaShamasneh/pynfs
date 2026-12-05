@@ -13,6 +13,7 @@ import socket
 import select
 import threading
 import errno
+import random
 
 try:
     import xdrlib3 as xdrlib
@@ -189,7 +190,7 @@ socket.socket.send_record = _send_record
 class RPCClient(object):
     def __init__(self, host='localhost', port=51423,
                  program=None, version=None, sec_list=None, timeout=15.0,
-                 uselowport=False):
+                 uselowport=False, rdma=False):
         self.debug = 0
         t = threading.currentThread()
         self.lock = threading.Lock()
@@ -199,6 +200,7 @@ class RPCClient(object):
         self.remoteport = port
         self.timeout = timeout
         self.uselowport = uselowport
+        self.rdma = rdma # use RPC-over-RDMA (see rdma.py) instead of TCP
         self._socket = {}
         self.getsocket() # init socket, is this needed here?
         self.ipaddress = os.fsencode(self.socket.getsockname()[0])
@@ -207,6 +209,13 @@ class RPCClient(object):
         self.default_prog = program
         self.default_vers = version
         self.xid = 0
+        if rdma:
+            # Not 0 every time: a run that sends the same calls with the same
+            # xids as one a minute before gets the server's cached replies
+            # instead of its calls being done (over TCP the source port,
+            # different each time, keeps them apart).  nfs4.1 starts at a
+            # random xid as well.
+            self.xid = random.randrange(0x100000000)
         self._xidlist = {}
         if sec_list is None:
             sec_list = [SecAuthNone()]
@@ -239,16 +248,20 @@ class RPCClient(object):
 
     def getsocket(self):
         t = threading.currentThread()
-        self.lock.acquire()
-        if t in self._socket:
-            out = self._socket[t]
-        else:
-            out = self._socket[t] = socket.socket(self.af, socket.SOCK_STREAM)
-            if self.uselowport:
-                self.bindsocket(out)
-            out.connect(self.sa)
-            out.settimeout(self.timeout)
-        self.lock.release()
+        with self.lock:
+            if t not in self._socket:
+                self._socket[t] = self._new_socket()
+            return self._socket[t]
+
+    def _new_socket(self):
+        if self.rdma:
+            from .rdma import RdmaSocket
+            return RdmaSocket(self.sa, self.timeout)
+        out = socket.socket(self.af, socket.SOCK_STREAM)
+        if self.uselowport:
+            self.bindsocket(out)
+        out.connect(self.sa)
+        out.settimeout(self.timeout)
         return out
 
     socket = property(getsocket)
@@ -307,13 +320,19 @@ class RPCClient(object):
     def reconnect(self):
         t = threading.currentThread()
         self.lock.acquire()
-        self._socket[t].close()
-        out = self._socket[t] = socket.socket(self.af, socket.SOCK_STREAM)
-        if self.uselowport:
-            self.bindsocket(out)
-        out.connect((self.remotehost, self.remoteport))
-        out.settimeout(self.timeout)
-        self.lock.release()
+        try:
+            self._socket[t].close()
+            if self.rdma:
+                out = self._socket[t] = self._new_socket()
+            else:
+                out = self._socket[t] = socket.socket(self.af,
+                                                      socket.SOCK_STREAM)
+                if self.uselowport:
+                    self.bindsocket(out)
+                out.connect((self.remotehost, self.remoteport))
+                out.settimeout(self.timeout)
+        finally:
+            self.lock.release()
         return out
         
     def send(self, procedure, data=b'', program=None, version=None):

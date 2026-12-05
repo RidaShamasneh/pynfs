@@ -66,6 +66,39 @@ be skipped using --nocleanup.
  
 ------------------------------------------------
 
+RPC over RDMA:
+
+./testserver.py --rdma SERVER[:PORT]:/PATH [options] [flags] [testcode]
+
+runs the tests over RPC-over-RDMA version 1 (RFC 8166) instead of TCP.  The
+port is 20049, the usual one for NFS over RDMA, unless the URL gives another
+one (so an explicit :2049 cannot be used with --rdma).
+
+It needs librdmacm and libibverbs from rdma-core (Debian: librdmacm1
+libibverbs1 ibverbs-providers; Fedora: librdmacm libibverbs); they are
+reached with ctypes, and only when --rdma is used.
+
+The transport is the one that nfs4.1 uses (rpc/rdma.py and rpc/rdma_verbs.py
+in the top of the pynfs tree, see "RPC over RDMA" in nfs4.1/README), so this
+works from the source tree: lib/rpc/rdma.py finds that directory next to
+nfs4.0, or in the one named by the PYNFS_RPC_DIR environment variable.
+lib/rpc is a different package from it, with the same name, which is why the
+transport is loaded under another one.
+
+Differences from nfs4.1:
+* NFSv4.0 has no sessions, so nothing says how big a reply may be: each call
+  gets a Reply chunk of 1 MiB + 4 KiB.  A reply larger than that fails.
+* No Write chunks and no Read chunks at a position other than zero: READ data
+  comes back in the Reply chunk and a big call (a big WRITE) is sent as one
+  long call, both copied.
+* NFSv4.0 callbacks do not use the RDMA connection: the server connects to
+  the client's callback server over TCP, as without --rdma.
+* Each thread has a connection of its own, as with TCP, and a lost connection
+  is made again (and the call sent again), as with TCP.
+* Each connection pins memory for its chunks: see RLIMIT_MEMLOCK in nfs4.1/README.
+
+------------------------------------------------
+
 Problems:
 
 Get a warning message along the lines of:
