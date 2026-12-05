@@ -138,9 +138,15 @@ RPC over RDMA
     SETATTR with a big ACL) are copied into one registered buffer, as the
     RFC has it: only the data of READ and WRITE may use a Read chunk at a
     position other than zero.
-  * READ_PLUS, several READs in one COMPOUND and big READDIR/READLINK/GETXATTR
-    results come back through the Reply chunk, copied; READ data placed in a
-    Write chunk is copied once more out of the registered buffer.
+  * Only one READ per COMPOUND gets a Write chunk.  A Write list with more
+    than one chunk is mishandled by nfsd 5.15: it reports them all as filled,
+    leaves them untouched and sends a reply that does not decode.  So several
+    READs, READ_PLUS and big READDIR/READLINK/GETXATTR results come back
+    through the Reply chunk (READDIR is not eligible for a Write chunk in
+    the first place), and are copied out of it, twice.
+  * READ data placed in a Write chunk is copied once out of the registered
+    buffer, about 2% of the time of a 900 KB READ; avoiding it would mean the
+    server writing into an immutable bytes object.
   * Callbacks, and the replies to them, must fit inline.
   * No reconnect and no keepalive: a peer that vanishes without
     disconnecting is only noticed when the next send fails.
