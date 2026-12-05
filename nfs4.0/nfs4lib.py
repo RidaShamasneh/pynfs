@@ -293,9 +293,11 @@ class NFS4Client(rpc.RPCClient):
         self.seqid = {}
         self.opts = opts
         uselowport = getattr(opts, "secure", False)
+        rdma = getattr(opts, "rdma", False)
         rpc.RPCClient.__init__(self, host, port,
                                program=NFS4_PROGRAM, version=4,
-                               sec_list=sec_list, uselowport=uselowport)
+                               sec_list=sec_list, uselowport=uselowport,
+                               rdma=rdma)
 
     def _start_cb_server(self, name=None):
         # Start up callback server associated with this client
