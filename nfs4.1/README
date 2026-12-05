@@ -55,8 +55,9 @@ RPC over RDMA
 
   The port is 20049, the usual one for NFS over RDMA, unless the URL gives
   another.  In your own code: NFS4Client(host, port, minorversion, rdma=True).
-  NFSv4.1 and 4.2 only; nfs4.0, nfs3client and the proxy and data server do
-  not use it.
+  This is the NFSv4.1 and 4.2 side.  nfs4.0/testserver.py has --rdma too,
+  with the same transport: see "RPC over RDMA" in nfs4.0/README.  nfs3client
+  and the proxy and data server do not use it.
 
   REQUIREMENTS
   ============
@@ -242,18 +243,18 @@ RPC over RDMA
 
   PLAN
   ====
-  RDMA support is meant to grow in phases.  Only the first one is done.
+  RDMA support is meant to grow in phases.  The first two are done.
 
   Phase 1: NFSv4.1 and 4.2 (done)
     The client transport described above, testserver.py --rdma and the tests
     for it.
 
-  Phase 2: NFSv4.0
-    Add --rdma to nfs4.0/testserver.py, using the same transport
-    (rpc/rdma.py).  nfs4.0 has its own rpc package and a synchronous client,
-    so it needs an adapter between the two.  Without sessions nothing limits
-    the size of a reply, so the Reply chunk size has to be chosen some other
-    way.  Callbacks would stay on TCP at first.
+  Phase 2: NFSv4.0 (done)
+    nfs4.0/testserver.py --rdma, using the same transport (rpc/rdma.py)
+    through an adapter for the synchronous client of nfs4.0
+    (nfs4.0/lib/rpc/rdma.py).  Without sessions nothing limits the size of a
+    reply, so each call gets a Reply chunk of 1 MiB + 4 KiB.  There are no
+    Write chunks, and callbacks stay on TCP.  See nfs4.0/README.
 
   Phase 3: NFSv3
     Let the NFSv3 client (nfs3client.py, used by dataserver.py) connect over
