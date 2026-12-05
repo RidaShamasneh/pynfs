@@ -1,7 +1,9 @@
 """Connection loss, credits and unusable replies, against a fake server (needs a
 local RDMA address in PYNFS_FAKE_ADDR)."""
+import importlib.util
 import os
 import random
+import socket
 import struct
 import subprocess
 import sys
@@ -12,6 +14,9 @@ from unittest import mock
 
 from .common import FAKE_ADDR, NO_RDMA, nfs4client, rdma, AuthSys, UID, GID, pipes_of
 from rpc.rpc import DeferredData, RPCTimeout
+
+V40_RDMA = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(
+    os.path.abspath(__file__)))), "nfs4.0", "lib", "rpc", "rdma.py")
 
 FAKE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                     "fakeserver.py")
@@ -230,3 +235,32 @@ class UnusableReplies(Pipes):
 
     def test_truncated_chunk_lists(self):
         self.assertIn("truncated", self.answer(rdma.RDMA_MSG, b"\0" * 4))
+
+
+class Version40(Pipes):
+    """The socket the NFSv4.0 client uses."""
+    def socket(self):
+        spec = importlib.util.spec_from_file_location("v40_rdma", V40_RDMA)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _, port = self.fake("hang")
+        sock = module.RdmaSocket((FAKE_ADDR, port), timeout=2)
+        self.addCleanup(sock.close)
+        return module, sock
+
+    def test_rdma_error_is_reported_at_once(self):
+        module, sock = self.socket()
+        sock.send_record(a_call(7))
+        sock._pipe._handle_message(a_reply_header(7, rdma.RDMA_ERROR) +
+                                   struct.pack(">I", 2))        # ERR_CHUNK
+        # its own copy of the transport, so its own RdmaError; not an OSError,
+        # which RPCClient would answer by sending the call again
+        with self.assertRaises(module._load().RdmaError) as caught:
+            sock.recv_record()
+        self.assertIn("RDMA_ERROR 2", str(caught.exception))
+
+    def test_waiting_for_a_credit_is_a_socket_timeout(self):
+        _, sock = self.socket()
+        sock.send_record(a_call(1))
+        error = self.finishes(lambda: sock.send_record(a_call(2)))
+        self.assertIsInstance(error, socket.timeout)
