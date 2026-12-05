@@ -147,7 +147,15 @@ RPC over RDMA
   * READ data placed in a Write chunk is copied once out of the registered
     buffer, about 2% of the time of a 900 KB READ; avoiding it would mean the
     server writing into an immutable bytes object.
-  * Callbacks, and the replies to them, must fit inline.
+  * Callbacks, and the replies to them, must fit inline.  RFC 8167 makes
+    long backchannel messages optional and expects them to be small, and
+    they are not implemented here: a long callback (RDMA_NOMSG) is not
+    understood, and a callback reply larger than the inline size raises an
+    error.
+  * RDMA_MSGP and RDMA_DONE (deprecated by RFC 8166) are not supported: a
+    reply using either is dropped as a bad message, and its call waits for
+    the timeout.  RDMA_ERROR fails only the waiting call, with the error
+    code in the message; the connection stays up.
   * No reconnect and no keepalive: a peer that vanishes without
     disconnecting is only noticed when the next send fails.
   * The Reply chunk rule above is what nfsd 5.15 does.  Only that nfsd, over
@@ -157,7 +165,9 @@ RPC over RDMA
 
   TESTS OF THE TRANSPORT
   ======================
-  nfs4.1/rdmatests holds unit tests.  From the nfs4.1 directory:
+  nfs4.1/rdmatests holds unit tests.  They are not part of the installed
+  package (setup.py does not build or install them): run them from a source
+  checkout.  From the nfs4.1 directory:
 
       python3 -m unittest discover -s rdmatests -t . -v
 
@@ -191,6 +201,26 @@ RPC over RDMA
   The pynfs server tests themselves run over RDMA the same way as over TCP
   (testserver.py --rdma); only the groups that need a server restart
   (reboot) have not been tried.
+
+  Some server tests exist for the transport itself.  They are plain NFSv4.1
+  tests, so they also run over TCP, but are most useful with --rdma and
+  work against any server (Linux nfsd, NFS-Ganesha):
+
+      rdmaio     (st_rdma_io.py)     WRITE and READ of sizes that go inline,
+                                     in Read, Write and Reply chunks
+      rdmareply  (st_rdma_reply.py)  big replies that are not READ data
+                                     (Reply chunk): READDIR, many GETATTRs
+      rdmalong   (st_rdma_long.py)   long calls (RDMA_NOMSG): long names,
+                                     symlink, owners, large ACL, a WRITE
+                                     among other ops
+      rdmaread   (st_rdma_read.py)   READ edge cases: EOF, zero count,
+                                     unaligned lengths, two READs in one
+                                     COMPOUND, READ_PLUS
+
+  For example:
+
+      ./testserver.py --rdma --maketree --minorversion=1 SERVER:/export \
+          rdmaio rdmareply rdmalong rdmaread
 
 
 Server
