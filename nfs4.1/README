@@ -215,7 +215,9 @@ RPC over RDMA
                                      among other ops
       rdmaread   (st_rdma_read.py)   READ edge cases: EOF, zero count,
                                      unaligned lengths, two READs in one
-                                     COMPOUND, READ_PLUS
+                                     COMPOUND, a READ with other ops after
+                                     it, READDIR and READ in one COMPOUND,
+                                     READ_PLUS
 
   For example:
 
