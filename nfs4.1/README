@@ -218,11 +218,17 @@ RPC over RDMA
                                      COMPOUND, a READ with other ops after
                                      it, READDIR and READ in one COMPOUND,
                                      READ_PLUS
+      rdmacb     (st_rdma_cb.py)     the backchannel: delegations recalled
+                                     with CB_SEQUENCE and CB_RECALL, one and
+                                     six together (at once only if the
+                                     server uses several back channel
+                                     slots); needs a server that grants
+                                     read delegations
 
   For example:
 
       ./testserver.py --rdma --maketree --minorversion=1 SERVER:/export \
-          rdmaio rdmareply rdmalong rdmaread
+          rdmaio rdmareply rdmalong rdmaread rdmacb
 
 
 Server
