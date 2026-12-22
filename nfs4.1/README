@@ -224,11 +224,22 @@ RPC over RDMA
                                      server uses several back channel
                                      slots); needs a server that grants
                                      read delegations
+      rdmasession (st_rdma_session.py)
+                                     the reply cache and reconnecting:
+                                     replays of READ, READDIR and many
+                                     GETATTRs, too big to go inline; a
+                                     WRITE cut off by the loss of its
+                                     connection, retried over a new one
+                                     bound with BIND_CONN_TO_SESSION; two
+                                     connections on one session.  The
+                                     replays need a server that caches
+                                     replies of 12 KiB (NFS-Ganesha does
+                                     not cache READ and READDIR replies)
 
   For example:
 
       ./testserver.py --rdma --maketree --minorversion=1 SERVER:/export \
-          rdmaio rdmareply rdmalong rdmaread rdmacb
+          rdmaio rdmareply rdmalong rdmaread rdmacb rdmasession
 
 
 Server

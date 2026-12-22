@@ -29,6 +29,7 @@ __all__ = ["st_exchange_id.py", # draft 21
            "st_rdma_long.py",
            "st_rdma_read.py",
            "st_rdma_cb.py",
+           "st_rdma_session.py",
            "st_flex.py",
            "st_xattr.py",
            "st_courtesy.py",
