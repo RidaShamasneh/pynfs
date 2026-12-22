@@ -26,16 +26,16 @@ for _path in (_ROOT, _NFS41):        # as testserver.py's use_local does
     if _path not in sys.path:
         sys.path.insert(0, _path)
 
-import nfs4client                                   # noqa: E402
-import nfs_ops                                      # noqa: E402
-from nfs4lib import check, use_obj                  # noqa: E402
-from xdrdef.nfs4_const import *                     # noqa: E402,F401,F403
-from xdrdef.nfs4_type import *                      # noqa: E402,F401,F403
-from rpc.security import AuthSys                    # noqa: E402
-import rpc.rdma as rdma                             # noqa: E402
+import nfs4client
+import nfs_ops
+from nfs4lib import check, use_obj
+from xdrdef.nfs4_const import *
+from xdrdef.nfs4_type import *
+from rpc.security import AuthSys
+import rpc.rdma as rdma
 
 op = nfs_ops.NFS4ops()
-ANY_STATEID = stateid4(0, b"\0" * 12)               # noqa: F405
+ANY_STATEID = stateid4(0, b"\0" * 12)
 
 
 def _host_port(value, default_port):
@@ -97,22 +97,22 @@ class RdmaServerTest(unittest.TestCase):
                     max_response=2097152):
         client = client or self.new_client()
         record = client.new_client(self.unique(b"client"))
-        sess = record.create_session(fore_attrs=channel_attrs4(  # noqa: F405
+        sess = record.create_session(fore_attrs=channel_attrs4(
             0, max_request, max_response, 8192, 128, 8, []))
-        sess.compound([op.reclaim_complete(FALSE)])           # noqa: F405
+        sess.compound([op.reclaim_complete(FALSE)])
         return sess
 
     def create_file(self, sess, data=b"", name=None):
         """Create a file with the given contents, return its filehandle."""
         name = name or self.unique(b"file")
         res = sess.compound(use_obj(EXPORT) + [
-            op.open(0, OPEN4_SHARE_ACCESS_BOTH |                  # noqa: F405
-                    OPEN4_SHARE_ACCESS_WANT_NO_DELEG,             # noqa: F405
-                    OPEN4_SHARE_DENY_NONE,                        # noqa: F405
-                    open_owner4(0, self.unique(b"owner")),        # noqa: F405
-                    openflag4(OPEN4_CREATE, createhow4(           # noqa: F405
-                        UNCHECKED4, {FATTR4_MODE: 0o644})),       # noqa: F405
-                    open_claim4(CLAIM_NULL, name)),               # noqa: F405
+            op.open(0, OPEN4_SHARE_ACCESS_BOTH |
+                    OPEN4_SHARE_ACCESS_WANT_NO_DELEG,
+                    OPEN4_SHARE_DENY_NONE,
+                    open_owner4(0, self.unique(b"owner")),
+                    openflag4(OPEN4_CREATE, createhow4(
+                        UNCHECKED4, {FATTR4_MODE: 0o644})),
+                    open_claim4(CLAIM_NULL, name)),
             op.getfh()])
         check(res, msg="open")
         stateid = res.resarray[-2].stateid
@@ -121,7 +121,7 @@ class RdmaServerTest(unittest.TestCase):
         step = min(100000, sess.fore_channel.maxrequestsize - 4096)
         for off in range(0, len(data), step):
             check(sess.compound([op.putfh(fh), op.write(
-                stateid, off, FILE_SYNC4, data[off:off + step])]),  # noqa: F405
+                stateid, off, FILE_SYNC4, data[off:off + step])]),
                 msg="write")
         check(sess.compound([op.putfh(fh), op.close(0, stateid)]),
               msg="close")
@@ -132,7 +132,7 @@ class RdmaServerTest(unittest.TestCase):
         res = sess.compound([op.putfh(fh), op.read(ANY_STATEID, offset, count)]
                             + list(extra), **kwargs)
         check(res, msg="read")
-        result = [r for r in res.resarray if r.resop == OP_READ][0]  # noqa: F405
+        result = [r for r in res.resarray if r.resop == OP_READ][0]
         return result.switch.switch.data, result.switch.switch.eof, res
 
     def read_all(self, sess, fh, count=100000):

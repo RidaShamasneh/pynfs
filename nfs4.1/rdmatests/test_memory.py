@@ -23,7 +23,7 @@ class MemoryLimits(RdmaServerTest):
         def reader():
             try:
                 results.append(self.read(sess, fh, 0, count)[0])
-            except Exception as e:                   # noqa: B902
+            except Exception as e:
                 results.append(e)
         workers = [threading.Thread(target=reader) for _ in range(threads)]
         for w in workers:

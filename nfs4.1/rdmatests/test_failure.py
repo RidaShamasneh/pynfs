@@ -11,7 +11,7 @@ import unittest
 from .common import FAKE_ADDR, nfs4client, rdma, AuthSys, UID, GID, pipes_of
 
 try:
-    import pyverbs                                  # noqa: F401
+    import pyverbs
     HAVE_PYVERBS = True
 except ImportError:
     HAVE_PYVERBS = False
