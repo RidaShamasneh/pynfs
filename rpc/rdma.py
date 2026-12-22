@@ -21,6 +21,16 @@ How messages travel:
     size, so set_reply_size() sets that as the largest chunk (64 KB to 4 MB).
     A call that says how big its reply can be (the reply_size hint) gets a
     chunk of just that size, 64 KB at least, so ordinary calls pin little.
+    nfsd wants the Reply chunk to hold the whole reply, READ data included,
+    even when the data goes in a Write chunk (a smaller one makes it drop the
+    connection), so the READ count is part of the size.  When the reply
+    without the READ data is known to fit inline, as for a READ with only a
+    few small ops around it, there is no Reply chunk at all.
+  * A READ can have its data placed by the server straight into a Write
+    chunk (RFC 8166 section 4.4, RFC 8267), instead of coming back through
+    the Reply chunk.  The caller says so with the read_size hint of
+    push_record(); see RecordWithPayload for how the data gets to the
+    NFS layer.  Other large replies still use the Reply chunk, copied.
   * The backchannel works over the same connection: calls from the server
     arrive as inline RDMA_MSG and are answered with an inline RDMA_MSG.
     Credits are kept apart (RFC 8167): the forward window is the server's
@@ -59,6 +69,8 @@ BACK_SLOTS = 4          # of those, kept for calls from the server (RFC 8167):
 REPLY_CHUNK_SIZE = 64 * 1024    # smallest Reply chunk (see set_reply_size)
 MAX_REPLY_CHUNK_SIZE = 4 * 1024 * 1024   # and the largest
 REPLY_SLACK = 4096      # room above the session's maximum response size
+WRITE_CHUNK_MIN = 2048  # READs larger than this get a Write chunk
+INLINE_HDR_ALLOWANCE = 128      # for the transport header of an inline reply
 POOL_BYTES = 4 * 1024 * 1024    # most memory idle pooled buffers pin
 SIZE_CLASS_STEP = 64 * 1024     # pooled buffers: powers of two up to this,
                                 # then multiples of it
@@ -101,11 +113,32 @@ def _negotiated_inline(private_data, ours):
     return MIN_INLINE_SIZE, MIN_INLINE_SIZE
 
 
+class RecordWithPayload(bytes):
+    """An RPC record whose READ data arrived in a Write chunk.
+
+    The bytes are the reduced reply, which has the data length but not the
+    data; payload is the data, to be spliced in by whoever decodes the reply
+    (nfs4lib.FancyNFS4Unpacker).  Slicing to the end keeps the payload, so it
+    survives the RPC layer taking the header off.
+    """
+    def __new__(cls, record, payload):
+        obj = bytes.__new__(cls, record)
+        obj.payload = payload
+        return obj
+
+    def __getitem__(self, key):
+        item = bytes.__getitem__(self, key)
+        if isinstance(key, slice) and key.stop is None:
+            return RecordWithPayload(item, self.payload)
+        return item
+
+
 class _Call(object):
     """Registered memory belonging to one call that is waiting for its reply."""
     def __init__(self, reply_mr, call_mr=None):
         self.reply_mr = reply_mr    # the Reply chunk, None if there is none
         self.call_mr = call_mr      # the Position Zero Read chunk, if any
+        self.write_mr = None        # the Write chunk for a READ, if any
 
 
 def _parse_chunk_lists(data, pos):
@@ -143,7 +176,7 @@ def _parse_chunk_lists(data, pos):
 class RdmaPipe(RpcPipe):
     """An RpcPipe that moves records over an RPC-over-RDMA connection."""
 
-    # callers (NFS4Client) may pass reply size hints to send_call()
+    # callers (NFS4Client) may pass read_size to send_call()
     supports_write_chunks = True
 
     def __init__(self, handler, address, recv_slots=RECV_SLOTS,
@@ -180,7 +213,8 @@ class RdmaPipe(RpcPipe):
         self._credit_cv = threading.Condition()
 
         self._reply_size = self._clamp_reply_size(reply_size)
-        self._free_mrs = {}             # size -> idle Reply chunk buffers
+        self._free_mrs = {}             # size -> idle Reply/Write chunk buffers
+        self.write_chunk_bytes = 0      # READ data received in Write chunks
         self._shrink_warned = False
         self._send_lock = threading.Lock()
         self._send_event = threading.Event()
@@ -275,8 +309,8 @@ class RdmaPipe(RpcPipe):
         return bool(mrs)
 
     def _get_mr(self, size, shrink=False):
-        """A remote-writable buffer, for a Reply chunk, of at least size
-        bytes; None if the memory can not be registered right now
+        """A remote-writable buffer, for a Reply or a Write chunk, of at
+        least size bytes; None if the memory can not be registered right now
         (RLIMIT_MEMLOCK).  With shrink, a smaller one (down to
         REPLY_CHUNK_SIZE) is accepted: a big reply may then fail, but
         ordinary calls keep working."""
@@ -314,12 +348,17 @@ class RdmaPipe(RpcPipe):
         mr.close()
 
     # ---- sending -------------------------------------------------------
-    def push_record(self, record, reply_size=None, max_reply=None):
+    def push_record(self, record, read_size=None, reply_size=None,
+                    max_reply=None):
         """Send one RPC call/reply, inline or as a long call.
 
-        reply_size is an upper bound for the reply: the Reply chunk is sized
-        for it.  Without it the Reply chunk can take anything the session
-        allows.
+        read_size says the call has one READ of that many bytes: a big enough
+        one gets a Write chunk, so the server places the data directly in
+        our memory.  Only for a reply the server could ever send.
+
+        reply_size is an upper bound for the reply, READ data not counted if
+        there is a read_size: the Reply chunk is sized for it.  Without it
+        the Reply chunk can take anything the session allows.
 
         max_reply is the most the call's session allows as a reply; it is
         what the Reply chunk may grow to.  Without it, whatever
@@ -344,16 +383,29 @@ class RdmaPipe(RpcPipe):
                 self._credit_cv.wait(1.0)
             self._check_alive()
             while True:
+                # A Write chunk for the READ data, if it is worth it
+                write_mr = None
+                if read_size and WRITE_CHUNK_MIN < read_size <= cap:
+                    write_mr = self._get_mr(read_size)
+                reply_mr = None
+                if write_mr is not None and reply_size is not None and \
+                        reply_size <= self._inline_reply - INLINE_HDR_ALLOWANCE:
+                    # The reply without the READ data fits inline: no Reply
+                    # chunk, so nothing more to pin.
+                    break
+                # A Reply chunk for the whole reply, READ data included
                 want = cap
                 if reply_size is not None:
-                    want = max(REPLY_CHUNK_SIZE, min(reply_size + REPLY_SLACK,
-                                                     cap))
+                    want = max(REPLY_CHUNK_SIZE, min(
+                        reply_size + (read_size or 0) + REPLY_SLACK, cap))
                 # Out of lockable memory: wait for a call in flight to
                 # finish and give its buffers back.  If there is none, make do
                 # with a smaller chunk
                 reply_mr = self._get_mr(want, shrink=not self._pending_calls)
                 if reply_mr is not None:
                     break
+                if write_mr is not None:
+                    self._put_mr(write_mr)
                 if not self._pending_calls:
                     raise RdmaError("cannot register a %d byte Reply chunk "
                                     "(RLIMIT_MEMLOCK too low?)"
@@ -361,12 +413,22 @@ class RdmaPipe(RpcPipe):
                 self._credit_cv.wait(1.0)
                 self._check_alive()
             call = _Call(reply_mr)
+            call.write_mr = write_mr
             self._pending_calls[xid] = call
         try:
-            # a Reply chunk the size of our buffer
-            reply_chunk = (struct.pack(">II", 1, 1) +
-                           _seg(reply_mr.rkey, reply_mr.size, reply_mr.addr))
+            # a Reply chunk the size of our buffer, and a Write chunk for READ
+            # data if there is one (XDR rounds the data up to a multiple of 4)
+            reply_chunk = struct.pack(">I", 0)
+            if reply_mr is not None:
+                reply_chunk = (struct.pack(">II", 1, 1) +
+                               _seg(reply_mr.rkey, reply_mr.size,
+                                    reply_mr.addr))
             write_list = struct.pack(">I", 0)
+            if call.write_mr is not None:
+                write_list = (struct.pack(">II", 1, 1) +
+                              _seg(call.write_mr.rkey, (read_size + 3) & ~3,
+                                   call.write_mr.addr) +
+                              struct.pack(">I", 0))
             hdr = RDMA_HDR.pack(xid, RPCRDMA_VERSION, self._fwd_slots,
                                 RDMA_MSG)
             tail = write_list + reply_chunk
@@ -403,7 +465,9 @@ class RdmaPipe(RpcPipe):
         except Exception:
             call = self._release(xid)
             if call is not None:
-                self._put_mr(call.reply_mr)
+                for mr in (call.reply_mr, call.write_mr):
+                    if mr is not None:
+                        self._put_mr(mr)
             raise
 
     def _check_alive(self):
@@ -534,6 +598,7 @@ class RdmaPipe(RpcPipe):
         call = self._release(xid)
         if call is None:
             raise RdmaError("reply with unknown xid %#x" % xid)
+        payload = None
         try:
             if proc == RDMA_ERROR:
                 err = struct.unpack_from(">I", data, RDMA_HDR.size)[0]
@@ -542,18 +607,29 @@ class RdmaPipe(RpcPipe):
                               % (err, xid))
                 self._fail(xid, RdmaError("server sent RDMA_ERROR %d" % err))
                 return
-            pos, reply_len, _ = _parse_chunk_lists(data, RDMA_HDR.size)
+            pos, reply_len, write_lens = _parse_chunk_lists(data,
+                                                            RDMA_HDR.size)
+            if call.write_mr is not None and write_lens and write_lens[0]:
+                # The server placed READ data in our Write chunk.  Copy it out
+                # now: the buffer goes back to the pool below.
+                placed = min(write_lens[0], call.write_mr.size)
+                payload = call.write_mr.read(placed)
+                self.write_chunk_bytes += placed
             if proc == RDMA_MSG:
                 record = data[pos:]
             elif proc == RDMA_NOMSG:
-                if reply_len is None or \
+                if call.reply_mr is None or reply_len is None or \
                         reply_len > call.reply_mr.size:
                     raise RdmaError("RDMA_NOMSG without a usable Reply chunk")
                 record = call.reply_mr.read(reply_len)
             else:
                 raise RdmaError("unexpected RPC-RDMA proc %d" % proc)
         finally:
-            self._put_mr(call.reply_mr)
+            for mr in (call.reply_mr, call.write_mr):
+                if mr is not None:
+                    self._put_mr(mr)
+        if payload:
+            record = RecordWithPayload(record, payload)
         self._dispatch(record)
 
     @staticmethod
@@ -621,7 +697,7 @@ class RdmaPipe(RpcPipe):
             self._free_mrs = {}
         mrs = self._recv_mrs + [send_mr] + idle_mrs
         for call in calls:
-            for mr in (call.reply_mr, call.call_mr):
+            for mr in (call.reply_mr, call.call_mr, call.write_mr):
                 if mr is not None:
                     mrs.append(mr)
         self._free(mrs)
