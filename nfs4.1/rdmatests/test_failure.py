@@ -29,6 +29,9 @@ class FakeServerTest(unittest.TestCase):
         proc = subprocess.Popen([sys.executable, FAKE, FAKE_ADDR, str(port),
                                  mode], stdout=subprocess.PIPE,
                                 universal_newlines=True)
+        # cleanups run last first: kill it, reap it, close its pipe
+        self.addCleanup(proc.stdout.close)
+        self.addCleanup(proc.wait)
         self.addCleanup(proc.kill)
         timer = threading.Timer(30, proc.kill)      # never hang the tests
         timer.daemon = True
