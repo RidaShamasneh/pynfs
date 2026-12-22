@@ -44,6 +44,12 @@ _BIG_ATTRS = sum(1 << globals()[n] for n in (
     "FATTR4_ACL", "FATTR4_DACL", "FATTR4_SACL", "FATTR4_FS_LOCATIONS",
     "FATTR4_FS_LOCATIONS_INFO", "FATTR4_SEC_LABEL") if n in globals())
 
+# A WRITE with at least this much data is left out of the packed call, and an
+# RDMA transport sends it from where it is, without copying it.  Registering
+# the memory costs more than copying below about this size.
+DETACH_WRITE_MIN = 32768
+
+
 def reply_bound(ops, tag, read_data_elsewhere):
     """An upper bound for the size of the reply to a COMPOUND, or None if there
     is no useful one.  An RDMA transport sizes the Reply chunk with it, since
@@ -167,7 +173,16 @@ class NFS4Client(rpc.Client, rpc.Server):
             pipe = self.c1
         rdma_hints = getattr(pipe, "supports_write_chunks", False) and \
             credinfo.flavor in (rpc.AUTH_NONE, rpc.AUTH_SYS)
-        p = packer(check_enum=checks, check_array=checks)
+        writes = [a for a in ops if a.argop == OP_WRITE] if rdma_hints else []
+        if len(writes) == 1 and isinstance(writes[0].opwrite.data, bytes) \
+                and len(writes[0].opwrite.data) >= DETACH_WRITE_MIN \
+                and packer is nfs4lib.FancyNFS4Packer:
+            # leave the data out, so that it is not copied on the way
+            p = nfs4lib.DetachingNFS4Packer(check_enum=checks,
+                                            check_array=checks)
+            p.detach_write = True
+        else:
+            p = packer(check_enum=checks, check_array=checks)
         c4 = COMPOUND4args(tag, version, ops)
         if SHOW_TRAFFIC:
             log_cb.info("compound args = %r" % (c4,))
@@ -186,7 +201,11 @@ class NFS4Client(rpc.Client, rpc.Server):
             reads = [a for a in ops if a.argop == OP_READ]
             if len(reads) == 1:
                 hints["read_size"] = reads[0].opread.count
-            # How big a Reply chunk it needs for the rest
+            # The data of a WRITE left out of the call is sent from where the
+            # caller has it
+            if getattr(p, "detached", None) is not None:
+                hints["write_detached"] = p.detached
+            # ... and how big a Reply chunk it needs for the rest
             bound = reply_bound(ops, tag, len(reads) == 1)
             if bound is not None:
                 hints["reply_size"] = bound

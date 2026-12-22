@@ -11,7 +11,19 @@ How messages travel:
     inline buffers, and takes the server's answer to size what we may send
     inline (1024 when the server sends none).
   * A call that fits the inline size goes in a single RDMA_MSG.
-  * A larger call goes as RDMA_NOMSG with the whole RPC call in a
+  * A call whose WRITE data the caller has left out of it (the write_detached
+    hint of push_record(): the call without the data, where the data
+    belongs, and the data, the caller's own bytes object; see
+    nfs4lib.DetachingNFS4Packer) goes as an RDMA_MSG without the data, plus a
+    Read chunk at that position (RFC 8166 section 4.3, RFC 8267).  The data is
+    registered where the caller has it, so none of it is copied, and the
+    server RDMA Reads just that into its own buffers.  The chunk is the data
+    with no XDR pad: the receiver rounds a Read chunk up to a multiple of
+    four itself (RFC 8166 section 3.4.5), and a pad put in the message as
+    well makes nfsd read the rest of the call one byte off.  If the rest
+    does not fit inline or the data can not be registered, the data is put
+    back and the call goes as a long call.
+  * Any other larger call goes as RDMA_NOMSG with the whole RPC call in a
     Position Zero Read chunk: the call is copied to a registered buffer and
     the server RDMA Reads it (a "long call").
   * Every call carries a Reply chunk, a registered buffer the server RDMA
@@ -111,6 +123,12 @@ def _negotiated_inline(private_data, ours):
         if magic == CMP_MAGIC and version == CMP_VERSION:
             return (min(ours, (recv + 1) << 10), min(ours, (send + 1) << 10))
     return MIN_INLINE_SIZE, MIN_INLINE_SIZE
+
+
+def _put_back(record, position, data):
+    """The call with the data (and its XDR pad) back where it belongs."""
+    return (record[:position] + data + b"\0" * ((-len(data)) % 4) +
+            record[position:])
 
 
 class RecordWithPayload(bytes):
@@ -215,6 +233,7 @@ class RdmaPipe(RpcPipe):
         self._reply_size = self._clamp_reply_size(reply_size)
         self._free_mrs = {}             # size -> idle Reply/Write chunk buffers
         self.write_chunk_bytes = 0      # READ data received in Write chunks
+        self.in_place_write_bytes = 0   # WRITE data sent in place
         self._shrink_warned = False
         self._send_lock = threading.Lock()
         self._send_event = threading.Event()
@@ -349,7 +368,7 @@ class RdmaPipe(RpcPipe):
 
     # ---- sending -------------------------------------------------------
     def push_record(self, record, read_size=None, reply_size=None,
-                    max_reply=None):
+                    max_reply=None, write_detached=None):
         """Send one RPC call/reply, inline or as a long call.
 
         read_size says the call has one READ of that many bytes: a big enough
@@ -363,6 +382,10 @@ class RdmaPipe(RpcPipe):
         max_reply is the most the call's session allows as a reply; it is
         what the Reply chunk may grow to.  Without it, whatever
         set_reply_size() last said, for the whole pipe.
+
+        write_detached is (position, data): record is the call without the
+        data of its WRITE, which belongs at position and is sent from where
+        the caller has it, if the call is too big to go inline.
         """
         self._check_alive()
         cap = self._reply_size if max_reply is None else \
@@ -434,7 +457,18 @@ class RdmaPipe(RpcPipe):
             tail = write_list + reply_chunk
             inline = hdr + struct.pack(">I", 0) + tail  # read list is empty
             msg = None
-            if len(inline) + len(record) <= self._inline_send:
+            if write_detached is not None:
+                position, payload = write_detached
+                whole = len(record) + len(payload) + (-len(payload)) % 4
+                if len(inline) + whole <= self._inline_send:
+                    record = _put_back(record, position, payload)
+                    msg = inline + record
+                else:
+                    msg = self._detached_in_place(call, xid, record, position,
+                                                  payload, tail)
+                    if msg is None:         # the call as it would have been
+                        record = _put_back(record, position, payload)
+            elif len(inline) + len(record) <= self._inline_send:
                 msg = inline + record
             if msg is None:
                 try:
@@ -469,6 +503,38 @@ class RdmaPipe(RpcPipe):
                     if mr is not None:
                         self._put_mr(mr)
             raise
+
+    def _detached_in_place(self, call, xid, record, position, data, tail):
+        """The message for a call whose WRITE data is sent from where the
+        caller has it, in a Read chunk at its position, or None if that is
+        not possible (the rest does not fit inline, or no memory to register
+        it): then the data has to be put back into the call, and it goes as a
+        long call."""
+        if len(tail) + len(record) + 16 + 28 > self._inline_send:
+            return None
+        try:
+            try:
+                mr = verbs.PinnedBytes(self._conn.pd, data, 0, len(data),
+                                       verbs.IBV_ACCESS_REMOTE_READ)
+            except verbs.VerbsError:
+                if not self._reclaim_idle():
+                    raise
+                mr = verbs.PinnedBytes(self._conn.pd, data, 0, len(data),
+                                       verbs.IBV_ACCESS_REMOTE_READ)
+        except verbs.VerbsError as e:
+            log_t.debug("registering the caller's data failed: %s" % e)
+            return None
+        read_list = (struct.pack(">II", 1, position) +
+                     _seg(mr.rkey, len(data), mr.addr) + struct.pack(">I", 0))
+        msg = (RDMA_HDR.pack(xid, RPCRDMA_VERSION, self._fwd_slots,
+                             RDMA_MSG) + read_list + tail +
+               record)
+        if len(msg) > self._inline_send:
+            mr.close()
+            return None
+        call.call_mr = mr
+        self.in_place_write_bytes += len(data)
+        return msg
 
     def _check_alive(self):
         if self._lost is not None:
