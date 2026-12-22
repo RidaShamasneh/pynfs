@@ -710,10 +710,21 @@ class RdmaPipe(RpcPipe):
 
     def _dispatch(self, record):
         """Same path an incoming TCP record takes, on its own thread"""
-        t = threading.Thread(target=self._handler._event_rpc_record,
-                             args=(record, self))
+        t = threading.Thread(target=self._handle_record, args=(record,))
         t.daemon = True
         t.start()
+
+    def _handle_record(self, record):
+        try:
+            self._handler._event_rpc_record(record, self)
+        except RdmaError:
+            if self._lost is None:
+                raise
+            # e.g. the reply to a server's callback, when the connection
+            # closed while the callback was being handled: nobody to send
+            # it to, and nobody waiting for it here
+            log_t.debug("dropped the reply to a call: connection lost: %s"
+                        % self._lost)
 
     # ---- loss and teardown ---------------------------------------------
     def _connection_lost(self, reason):
