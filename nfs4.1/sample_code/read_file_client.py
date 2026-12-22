@@ -37,7 +37,6 @@ def main():
     server = args[0].encode()
     path = [c.encode() for c in args[1].split("/") if c]
     port = int(args[2]) if len(args) > 2 else (20049 if RDMA else 2049)
-    chunk = 32768
 
     # 1. Connect and set credentials (AUTH_SYS as the current user)
     client = nfs4client.NFS4Client(server, port, minorversion=1, rdma=RDMA)
@@ -46,6 +45,10 @@ def main():
 
     # 2. EXCHANGE_ID + CREATE_SESSION + RECLAIM_COMPLETE
     sess = client.new_client_session(b"read_file_client")
+
+    # A READ reply (data plus the PUTFH and READ headers) must fit in the
+    # session's maximum response size, or the server says NFS4ERR_REP_TOO_BIG
+    chunk = min(32768, sess.fore_channel.maxresponsesize - 512)
 
     # 3. PUTROOTFH, LOOKUP dir..., OPEN(file, read), GETFH
     dirpath, name = path[:-1], path[-1]
