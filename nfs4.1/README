@@ -51,7 +51,7 @@ RPC over RDMA
   to a server over RPC-over-RDMA version 1 (RFC 8166) instead of TCP:
 
       ./testserver.py --rdma SERVER[:PORT]/PATH <options> <tests>
-      ./read_example.py --rdma SERVER /export/file
+      ./sample_code/read_file_client.py --rdma SERVER /export/file
 
   The port is 20049, the usual one for NFS over RDMA, unless the URL gives
   another.  In your own code: NFS4Client(host, port, minorversion, rdma=True).

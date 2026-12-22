@@ -3,9 +3,9 @@
 Minimal example: read a file from an NFSv4.1 export using the pynfs library.
 
 Usage (from the nfs4.1 directory, after `python3 setup.py build`):
-    ./read_example.py [--rdma] <server> <path-inside-export> [port]
-    ./read_example.py 127.0.0.1 /hello.txt
-    ./read_example.py --rdma 10.9.9.1 /srv/nfs/share/tree/file   # port 20049
+    ./sample_code/read_file_client.py [--rdma] <server> <path-inside-export> [port]
+    ./sample_code/read_file_client.py 127.0.0.1 /hello.txt
+    ./sample_code/read_file_client.py --rdma 10.9.9.1 /srv/nfs/share/tree/file   # port 20049
 
 --rdma uses RPC-over-RDMA (needs librdmacm and libibverbs from rdma-core).
 
@@ -17,8 +17,8 @@ import os
 
 # Make the generated xdr/rpc packages importable when run from the source tree
 here = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, here)
 sys.path.insert(0, os.path.join(here, ".."))
+sys.path.insert(0, os.path.join(here, "..", ".."))
 
 import nfs4client
 import nfs_ops
@@ -45,14 +45,14 @@ def main():
                                         name=b"pynfs-example"))
 
     # 2. EXCHANGE_ID + CREATE_SESSION + RECLAIM_COMPLETE
-    sess = client.new_client_session(b"read_example")
+    sess = client.new_client_session(b"read_file_client")
 
     # 3. PUTROOTFH, LOOKUP dir..., OPEN(file, read), GETFH
     dirpath, name = path[:-1], path[-1]
     ops = [op.putrootfh()] + [op.lookup(d) for d in dirpath]
     ops += [op.open(0, OPEN4_SHARE_ACCESS_READ | OPEN4_SHARE_ACCESS_WANT_NO_DELEG,
                     OPEN4_SHARE_DENY_NONE,
-                    open_owner4(0, b"read_example_owner"),
+                    open_owner4(0, b"read_file_client_owner"),
                     openflag4(OPEN4_NOCREATE),
                     open_claim4(CLAIM_NULL, name)),
             op.getfh()]
