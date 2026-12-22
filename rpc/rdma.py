@@ -18,7 +18,9 @@ How messages travel:
     Writes a reply into if it does not fit inline (a "long reply").  The
     reply then arrives as RDMA_NOMSG and the data is taken from that buffer.
     An NFSv4.1 server never sends more than the session's maximum response
-    size, so set_reply_size() sets that as the chunk size (64 KB to 4 MB).
+    size, so set_reply_size() sets that as the largest chunk (64 KB to 4 MB).
+    A call that says how big its reply can be (the reply_size hint) gets a
+    chunk of just that size, 64 KB at least, so ordinary calls pin little.
   * The backchannel works over the same connection: calls from the server
     arrive as inline RDMA_MSG and are answered with an inline RDMA_MSG.
     Credits are kept apart (RFC 8167): the forward window is the server's
@@ -141,6 +143,9 @@ def _parse_chunk_lists(data, pos):
 class RdmaPipe(RpcPipe):
     """An RpcPipe that moves records over an RPC-over-RDMA connection."""
 
+    # callers (NFS4Client) may pass reply size hints to send_call()
+    supports_write_chunks = True
+
     def __init__(self, handler, address, recv_slots=RECV_SLOTS,
                  reply_size=REPLY_CHUNK_SIZE, back_slots=BACK_SLOTS,
                  inline_size=INLINE_SIZE):
@@ -250,8 +255,9 @@ class RdmaPipe(RpcPipe):
         return (size + SIZE_CLASS_STEP - 1) & ~(SIZE_CLASS_STEP - 1)
 
     def set_reply_size(self, max_response_size):
-        """Set the Reply chunk size from the session's maximum response size
-        (ca_maxresponsesize)."""
+        """Set the largest Reply chunk, and the size of those of calls that do
+        not say how big their reply can be, for calls that do not say which
+        session's maximum response size (ca_maxresponsesize) applies."""
         size = self._clamp_reply_size(max_response_size + REPLY_SLACK)
         with self._lock:
             if size == self._reply_size:
@@ -308,9 +314,20 @@ class RdmaPipe(RpcPipe):
         mr.close()
 
     # ---- sending -------------------------------------------------------
-    def push_record(self, record):
-        """Send one RPC call/reply, inline or as a long call."""
+    def push_record(self, record, reply_size=None, max_reply=None):
+        """Send one RPC call/reply, inline or as a long call.
+
+        reply_size is an upper bound for the reply: the Reply chunk is sized
+        for it.  Without it the Reply chunk can take anything the session
+        allows.
+
+        max_reply is the most the call's session allows as a reply; it is
+        what the Reply chunk may grow to.  Without it, whatever
+        set_reply_size() last said, for the whole pipe.
+        """
         self._check_alive()
+        cap = self._reply_size if max_reply is None else \
+            self._clamp_reply_size(max_reply + REPLY_SLACK)
         xid, mtype = struct.unpack(">II", record[:8])
         if mtype == 1:      # REPLY, to a call the server made (backchannel)
             # the credit field of a backward Reply is our backward grant
@@ -327,11 +344,14 @@ class RdmaPipe(RpcPipe):
                 self._credit_cv.wait(1.0)
             self._check_alive()
             while True:
+                want = cap
+                if reply_size is not None:
+                    want = max(REPLY_CHUNK_SIZE, min(reply_size + REPLY_SLACK,
+                                                     cap))
                 # Out of lockable memory: wait for a call in flight to
                 # finish and give its buffers back.  If there is none, make do
                 # with a smaller chunk
-                reply_mr = self._get_mr(self._reply_size,
-                                        shrink=not self._pending_calls)
+                reply_mr = self._get_mr(want, shrink=not self._pending_calls)
                 if reply_mr is not None:
                     break
                 if not self._pending_calls:
