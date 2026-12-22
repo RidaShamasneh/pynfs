@@ -21,7 +21,9 @@ class WriteRead(RdmaServerTest):
 class WriteChunks(RdmaServerTest):
     """READ data placed by the server in a Write chunk.
 
-    These assert that the chunk is used, which a Linux nfsd does.
+    The tests that assert that the chunk is used, which a Linux nfsd does,
+    are skipped against a server that returns the data some other way
+    (NFS-Ganesha sends it in the Reply chunk).
     """
     SIZE = 1000003
 
@@ -37,7 +39,16 @@ class WriteChunks(RdmaServerTest):
         data, eof, res = self.read(self.sess, self.fh, offset, count, extra)
         return data, eof, self.pipe.write_chunk_bytes - before, res
 
+    def require_write_chunk(self):
+        """Skip unless the server places READ data in the Write chunk."""
+        data, _, placed, _ = self.read_placed(0, 4999)
+        self.assertEqual(data, self.data[:4999])
+        if not placed:
+            self.skipTest("the server does not place READ data in the "
+                          "Write chunk")
+
     def test_large_reads_are_placed_in_a_write_chunk(self):
+        self.require_write_chunk()
         # sizes that are not multiples of 4 matter: the XDR pad
         for offset, count in ((0, 2049), (0, 2050), (1, 3001), (0, 4096),
                               (7, 4999), (0, 100001), (3, 500003),
@@ -48,6 +59,7 @@ class WriteChunks(RdmaServerTest):
             self.assertEqual(placed, len(data), (offset, count))
 
     def test_reads_shorter_than_asked_and_at_the_end(self):
+        self.require_write_chunk()
         data, eof, placed, _ = self.read_placed(999000, 100000)
         self.assertEqual((data, eof), (self.data[999000:], True))
         self.assertEqual(placed, 1003)
@@ -62,6 +74,7 @@ class WriteChunks(RdmaServerTest):
 
     def test_a_result_after_the_read_still_lines_up(self):
         """The reply keeps no pad for the data: GETATTR must still decode."""
+        self.require_write_chunk()
         for count in (4999, 5000, 5001, 5002):
             data, _, placed, res = self.read_placed(
                 0, count, [op.getattr(1 << FATTR4_SIZE)])
@@ -74,6 +87,7 @@ class WriteChunks(RdmaServerTest):
         """The rest of the reply no longer fits inline, so there is a Reply
         chunk next to the Write chunk, and nfsd drops the connection unless
         that covers the READ data as well."""
+        self.require_write_chunk()
         for count in (100001, 300000, self.SIZE):
             data, _, placed, res = self.read_placed(
                 0, count, [op.getattr(1 << FATTR4_SIZE)])
