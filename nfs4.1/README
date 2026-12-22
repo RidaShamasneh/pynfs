@@ -165,6 +165,38 @@ RPC over RDMA
 
   TESTS OF THE TRANSPORT
   ======================
+  nfs4.1/rdmatests holds unit tests.  They are not part of the installed
+  package (setup.py does not build or install them): run them from a source
+  checkout.  From the nfs4.1 directory:
+
+      python3 -m unittest discover -s rdmatests -t . -v
+
+  The ones that need no server always run (test_reply_bound.py,
+  test_transport_units.py, test_nfs_hints.py, test_packer.py).  The rest are skipped unless told where a server
+  is, by environment variables:
+
+      PYNFS_RDMA_SERVER=host[:port]   a server listening for RDMA
+      PYNFS_EXPORT=/path              a writable directory on it
+      PYNFS_UID, PYNFS_GID            AUTH_SYS identity (default: ours; it
+                                      must be allowed to write there)
+      PYNFS_FAKE_ADDR=addr            an address of a local RDMA interface
+
+  They create and remove files in PYNFS_EXPORT, and assume a server that
+  honours Write chunks, as a Linux nfsd does.
+
+      test_data.py          data of every size survives, inline, in Read,
+                            Reply and Write chunks, and WRITE data sent
+                            without copying (including odd lengths, results
+                            after the READ or WRITE, and a count of the
+                            copies made)
+      test_chunk_sizes.py   which chunk buffers each kind of call registers
+      test_connections.py   extra connections and several sessions; leaks
+      test_memory.py        little lockable memory (lowers RLIMIT_MEMLOCK
+                            for the process)
+      test_failure.py       connection loss and credits, against
+                            fakeserver.py, a fake server; needs
+                            PYNFS_FAKE_ADDR, and is skipped without it
+
   The pynfs server tests themselves run over RDMA the same way as over TCP
   (testserver.py --rdma); only the groups that need a server restart
   (reboot) have not been tried.
