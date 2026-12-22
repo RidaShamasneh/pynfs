@@ -44,13 +44,14 @@ _BIG_ATTRS = sum(1 << globals()[n] for n in (
     "FATTR4_ACL", "FATTR4_DACL", "FATTR4_SACL", "FATTR4_FS_LOCATIONS",
     "FATTR4_FS_LOCATIONS_INFO", "FATTR4_SEC_LABEL") if n in globals())
 
-def reply_bound(ops, tag):
+def reply_bound(ops, tag, read_data_elsewhere):
     """An upper bound for the size of the reply to a COMPOUND, or None if there
     is no useful one.  An RDMA transport sizes the Reply chunk with it, since
     the most a session allows is far more than most replies need.
 
-    Wrong guesses are not an option, a reply that does not fit fails the call:
-    whatever is not known here is None.
+    read_data_elsewhere: the data of a READ comes some other way (an RDMA Write
+    chunk), so it is not counted.  Wrong guesses are not an option, a reply
+    that does not fit fails the call: whatever is not known here is None.
     """
     try:
         total = 1024 + len(tag)         # RPC and COMPOUND headers, the tag
@@ -62,7 +63,7 @@ def reply_bound(ops, tag):
                     return None
                 total += 2048
             elif a.argop == OP_READ:
-                total += 512 + a.opread.count
+                total += 512 + (0 if read_data_elsewhere else a.opread.count)
             elif a.argop == OP_READDIR:
                 total += 512 + a.opreaddir.maxcount
             elif a.argop == OP_READLINK:
@@ -180,8 +181,15 @@ class NFS4Client(rpc.Client, rpc.Server):
             # several, and is not always the one the session was made on
             hints["max_reply"] = max_response_size
         if rdma_hints:
-            # How big a Reply chunk it needs
-            bound = reply_bound(ops, tag)
+            # An RDMA transport can have the server place the data of a READ
+            # straight into a buffer of ours.  Only with a single READ, so
+            # that it is clear which result the data belongs to, and not with
+            # GSS, where a checksum or wrapping covers the data.
+            reads = [a for a in ops if a.argop == OP_READ]
+            if len(reads) == 1:
+                hints["read_size"] = reads[0].opread.count
+            # How big a Reply chunk it needs for the rest
+            bound = reply_bound(ops, tag, len(reads) == 1)
             if bound is not None:
                 hints["reply_size"] = bound
         return self.send_call(pipe, 1, p.get_buffer(), credinfo, **hints)
@@ -205,6 +213,8 @@ class NFS4Client(rpc.Client, rpc.Server):
         header, data = pipe.listen(xid, timeout)
         if data:
             p = nfs4lib.FancyNFS4Unpacker(data)
+            # READ data the server placed in a Write chunk, if any
+            p.ddp_payload = getattr(data, "payload", None)
             data = p.unpack_COMPOUND4res()
         return data
 
