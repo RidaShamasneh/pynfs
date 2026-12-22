@@ -344,8 +344,8 @@ class RdmaPipe(RpcPipe):
                 mr = self._chunk_mr(size, verbs.IBV_ACCESS_REMOTE_WRITE)
                 if size < wanted and not self._shrink_warned:
                     self._shrink_warned = True
-                    log_t.warn("RDMA chunk limited to %d bytes, not %d: "
-                               "RLIMIT_MEMLOCK is too low" % (size, wanted))
+                    log_t.warning("RDMA chunk limited to %d bytes, not %d: "
+                                  "RLIMIT_MEMLOCK is too low" % (size, wanted))
                 return mr
             except verbs.VerbsError as e:
                 log_t.debug("chunk registration failed: %s" % e)
@@ -604,7 +604,7 @@ class RdmaPipe(RpcPipe):
                     elif fd == conn.cc_fd:
                         self._completions()
         except Exception as e:
-            log_t.warn("RDMA event loop failed", exc_info=True)
+            log_t.warning("RDMA event loop failed", exc_info=True)
             self._connection_lost("event loop failed: %s" % e)
         self._teardown()
 
@@ -636,8 +636,8 @@ class RdmaPipe(RpcPipe):
             try:
                 self._handle_message(data)
             except Exception:
-                log_t.warn("bad RPC-over-RDMA message, dropped",
-                           exc_info=True)
+                log_t.warning("bad RPC-over-RDMA message, dropped",
+                              exc_info=True)
 
     def _fail(self, xid, error):
         deferred = self._pending.get(xid)
@@ -669,8 +669,8 @@ class RdmaPipe(RpcPipe):
             if proc == RDMA_ERROR:
                 err = struct.unpack_from(">I", data, RDMA_HDR.size)[0]
                 # the caller gets the error; this is not a bad message
-                log_t.warn("server sent RDMA_ERROR %d for xid %#x"
-                           % (err, xid))
+                log_t.warning("server sent RDMA_ERROR %d for xid %#x"
+                              % (err, xid))
                 self._fail(xid, RdmaError("server sent RDMA_ERROR %d" % err))
                 return
             pos, reply_len, write_lens = _parse_chunk_lists(data,
@@ -728,7 +728,7 @@ class RdmaPipe(RpcPipe):
             unanswered = list(self._pending_calls)
             self._credit_cv.notify_all()      # wake senders waiting for credit
         if not self._closed:
-            log_t.warn("RDMA connection lost: %s" % reason)
+            log_t.warning("RDMA connection lost: %s" % reason)
         self.clear_active()
         error = RdmaError("RDMA connection lost: %s" % reason)
         # Only calls whose reply has not arrived; answered ones have already
