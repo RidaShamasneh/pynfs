@@ -214,10 +214,8 @@ RPC over RDMA
                                      symlink, owners, large ACL, a WRITE
                                      among other ops
       rdmaread   (st_rdma_read.py)   READ edge cases: EOF, zero count,
-                                     unaligned lengths, two READs in one
-                                     COMPOUND, a READ with other ops after
-                                     it, READDIR and READ in one COMPOUND,
-                                     READ_PLUS
+                                     unaligned lengths, a READ with other
+                                     ops after it, READ_PLUS
       rdmacb     (st_rdma_cb.py)     the backchannel: delegations recalled
                                      with CB_SEQUENCE and CB_RECALL, one and
                                      six together (at once only if the
