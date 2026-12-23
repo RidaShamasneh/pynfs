@@ -60,12 +60,13 @@ RPC over RDMA
 
   REQUIREMENTS
   ============
-  librdmacm and libibverbs from rdma-core (Debian: librdmacm1 libibverbs1
-  ibverbs-providers; Fedora: librdmacm libibverbs).  Nothing else: the
-  transport reaches them with ctypes (rpc/rdma_verbs.py), loaded the first
-  time an RDMA connection is made, so nothing changes for TCP.  The struct
-  offsets in that file come from the rdma-core headers and are part of the
-  stable libibverbs/librdmacm ABI; they have been tried against rdma-core 28.
+  The pyverbs python bindings of rdma-core (Debian: python3-pyverbs;
+  Fedora: python3-pyverbs from rdma-core).  They are loaded the first time an
+  RDMA connection is made (rpc/rdma_pyverbs.py), so nothing changes for TCP.
+  They have been tried against rdma-core 61.  pyverbs does not return the
+  server's connection private data or the connection manager events: the
+  transport sends inline up to 1024 bytes and notices a lost connection
+  through a failed completion.
 
   SETTING UP A SERVER
   ===================

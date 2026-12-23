@@ -20,11 +20,11 @@ import time
 
 from pyverbs.cmid import CMID, AddrInfo, ConnParam
 from pyverbs.qp import QPInitAttr, QPCap
-import pyverbs.cm_enums as ce
+from pyverbs.librdmacm_enums import RAI_PASSIVE, rdma_port_space
 
 addr, port, mode = sys.argv[1], sys.argv[2], sys.argv[3]
-ai = AddrInfo(src=addr, dst=None, service=port, port_space=ce.RDMA_PS_TCP,
-              flags=ce.RAI_PASSIVE)
+ai = AddrInfo(src=addr, src_service=port,
+              port_space=rdma_port_space.RDMA_PS_TCP, flags=RAI_PASSIVE)
 cap = QPCap(max_send_wr=4, max_recv_wr=4, max_send_sge=1, max_recv_sge=1)
 listener = CMID(creator=ai, qp_init_attr=QPInitAttr(qp_type=2, qp_context=None,
                                                     cap=cap))

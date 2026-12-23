@@ -3,13 +3,14 @@ RPC-over-RDMA version 1 (RFC 8166) client transport.
 
 RdmaPipe is a drop-in replacement for RpcPipe: the layers above it keep
 calling send_call()/listen() and deal in whole RPC records, only the bytes on
-the wire differ.  It talks to librdmacm/libibverbs through the small ctypes
-layer in rdma_verbs.py, so there is nothing to install except rdma-core.
+the wire differ.  It talks to the RDMA hardware through pyverbs (see
+rdma_pyverbs.py), which comes with rdma-core (python3-pyverbs).
 
 How messages travel:
   * Connection setup sends the RFC 8797 private data, offering 4096 byte
-    inline buffers, and takes the server's answer to size what we may send
-    inline (1024 when the server sends none).
+    inline buffers.  pyverbs does not return the server's answer, so what we
+    may send inline is the 1024 bytes RFC 8166 guarantees (when it does,
+    _negotiated_inline() sizes it from the server's answer).
   * A call that fits the inline size goes in a single RDMA_MSG.
   * A call whose WRITE data the caller has left out of it (the write_detached
     hint of push_record(): the call without the data, where the data
@@ -67,7 +68,7 @@ import select
 import struct
 import threading
 
-from . import rdma_verbs as verbs
+from . import rdma_pyverbs as verbs
 from .rpc import RpcPipe, RPCConnectionClosed, log_t
 
 RPCRDMA_VERSION = 1
@@ -589,7 +590,7 @@ class RdmaPipe(RpcPipe):
         """Handle completions and CM events until the connection is gone."""
         conn = self._conn
         poller = select.poll()
-        for fd in (conn.cc_fd, conn.cm_fd, self._wake_r):
+        for fd in (conn.cc_fd, self._wake_r):
             poller.register(fd, select.POLLIN)
         try:
             while self._lost is None:
@@ -599,25 +600,12 @@ class RdmaPipe(RpcPipe):
                             os.read(self._wake_r, 64)
                         except OSError:
                             pass
-                    elif fd == conn.cm_fd:
-                        self._cm_events()
                     elif fd == conn.cc_fd:
                         self._completions()
         except Exception as e:
             log_t.warning("RDMA event loop failed", exc_info=True)
             self._connection_lost("event loop failed: %s" % e)
         self._teardown()
-
-    def _cm_events(self):
-        while True:
-            ev = self._conn.get_event()
-            if ev is None:
-                return
-            log_t.debug("RDMA CM event %s" % ev)
-            if ev.type in (verbs.CM_DISCONNECTED, verbs.CM_DEVICE_REMOVAL,
-                           verbs.CM_ADDR_CHANGE, verbs.CM_CONNECT_ERROR,
-                           verbs.CM_UNREACHABLE, verbs.CM_REJECTED):
-                self._connection_lost("CM event %s" % ev)
 
     def _completions(self):
         for wr_id, status, length in self._conn.completions():
