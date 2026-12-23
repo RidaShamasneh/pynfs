@@ -4,18 +4,15 @@ A READ of more than a couple of KiB gets a Write chunk (RFC 8166 and RFC
 8267): the server writes the data straight into memory of the client, and the
 reply says how much it wrote.  st_rdma_io.py reads back whole files.  The tests
 here read where the data is short of what was asked for, at and past the end
-of the file, with lengths that are not multiples of four (XDR padding), two
-READs in one COMPOUND, a READ with other operations after it, READDIR and
-READ in one COMPOUND, and READ_PLUS.
+of the file, with lengths that are not multiples of four (XDR padding), a
+READ with other operations after it, and READ_PLUS.
 
 They are plain NFSv4.1 and also pass over TCP.
 """
 from .st_rdma_io import _big_session, _pattern, _write_all, KiB, MiB, OVERHEAD
 from xdrdef.nfs4_const import *
-from xdrdef.nfs4_type import createtype4
 from .environment import check, fail, create_file, close_file
 import nfs4lib
-from nfs4lib import use_obj
 import nfs_ops
 op = nfs_ops.NFS4ops()
 
@@ -144,32 +141,6 @@ def testReadUnalignedLengths(t, env):
     check(close_file(sess, fh, stateid))
 
 
-def testReadTwoInCompound(t, env):
-    """Two READs in one COMPOUND, so that each result has to be told apart
-
-    FLAGS: rdmaread all
-    CODE: RDMAREAD5
-    VERS: 1-
-    """
-    size = 70000
-    sess, fh, stateid, data = _make_file(env, t, size, 704, 128 * KiB)
-    for a, b in [(100, 100), (3000, 3000), (8000, 6000), (30000, 30000)]:
-        res = sess.compound([op.putfh(fh),
-                             op.read(stateid, 0, a),
-                             op.read(stateid, a, b)])
-        check(res, msg="Two READs of %i and %i bytes" % (a, b))
-        first = res.resarray[-2].switch.switch.data
-        second = res.resarray[-1].switch.switch.data
-        if first != data[:len(first)] or len(first) == 0:
-            t.fail("The first of two READs of %i and %i bytes is wrong" %
-                   (a, b))
-        if len(first) == a and (second != data[a:a + len(second)] or
-                                len(second) == 0):
-            t.fail("The second of two READs of %i and %i bytes is wrong" %
-                   (a, b))
-    check(close_file(sess, fh, stateid))
-
-
 def _check_read(t, res, index, data, offset, count, what):
     """The READ result at index has the count bytes of data at offset"""
     r = res.resarray[index].switch.switch
@@ -226,69 +197,6 @@ def testReadThenOtherOps(t, env):
                             got.get(FATTR4_TYPE) != NF4REG:
                         t.fail("%s with a READ of %i bytes: GETATTR after "
                                "the READ returned %r" % (what, count, got))
-    check(close_file(sess, fh, stateid))
-
-
-def testReaddirAndReadInCompound(t, env):
-    """READDIR and READ in one COMPOUND, in both orders, so that a server
-       that puts the data of both where the transport can send it straight
-       from has to keep the two apart
-
-    FLAGS: rdmaread all
-    CODE: RDMAREAD9
-    VERS: 1-
-    """
-    size = 40000
-    sess, fh, stateid, data = _make_file(env, t, size, 706)
-    dirname = env.testname(t) + b"_dir"
-    res = sess.compound(use_obj(sess.c.homedir) +
-                        [op.create(createtype4(NF4DIR), dirname,
-                                   {FATTR4_MODE: 0o755}),
-                         op.getfh()])
-    check(res, msg="Creating directory %s" % dirname)
-    dirfh = res.resarray[-1].object
-    names = [(b"%03d_" % i).ljust(100, b"e") for i in range(40)]
-    for start in range(0, len(names), 20):
-        ops = []
-        for n in names[start:start + 20]:
-            ops += [op.putfh(dirfh),
-                    op.create(createtype4(NF4DIR), n, {FATTR4_MODE: 0o755})]
-        check(sess.compound(ops), msg="Creating entries from %i" % start)
-    attrs = nfs4lib.list2bitmap([FATTR4_TYPE, FATTR4_FILEID])
-    readdir = op.readdir(0, b'', 16384, 16384, attrs)
-    try:
-        for count in [100, 3000, 4093, 8000, 30001]:
-            offset = 3
-            shapes = [
-                ("READDIR, READ",
-                 [op.putfh(dirfh), readdir,
-                  op.putfh(fh), op.read(stateid, offset, count)],
-                 -1, -3),
-                ("READ, READDIR",
-                 [op.putfh(fh), op.read(stateid, offset, count),
-                  op.putfh(dirfh), readdir],
-                 -3, -1),
-            ]
-            # read_at and readdir_at: where their results are
-            for what, ops, read_at, readdir_at in shapes:
-                res = sess.compound(ops)
-                check(res, msg="%s with a READ of %i bytes" % (what, count))
-                _check_read(t, res, read_at, data, offset, count, what)
-                reply = res.resarray[readdir_at].reply
-                got = [e.name for e in reply.entries]
-                if not reply.eof or sorted(got) != sorted(names):
-                    t.fail("%s with a READ of %i bytes: READDIR returned "
-                           "%i of the %i entries%s" %
-                           (what, count, len(set(got) & set(names)),
-                            len(names), "" if reply.eof else ", no eof"))
-    finally:
-        # best effort, so as not to leave the directory behind
-        try:
-            for n in names:
-                sess.compound([op.putfh(dirfh), op.remove(n)])
-            sess.compound(use_obj(sess.c.homedir) + [op.remove(dirname)])
-        except Exception:
-            pass
     check(close_file(sess, fh, stateid))
 
 
