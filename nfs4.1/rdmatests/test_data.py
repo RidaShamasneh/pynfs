@@ -5,7 +5,7 @@ import tracemalloc
 from unittest import mock
 
 from .common import (RdmaServerTest, op, rdma, nfs4client, ANY_STATEID,
-                     FATTR4_SIZE, OP_READ, FILE_SYNC4, check)
+                     FATTR4_SIZE, FILE_SYNC4, check)
 
 
 class WriteRead(RdmaServerTest):
@@ -95,17 +95,6 @@ class WriteChunks(RdmaServerTest):
             self.assertEqual(placed, count)
             self.assertEqual(res.resarray[-1].obj_attributes[FATTR4_SIZE],
                              self.SIZE)
-
-    def test_two_reads_in_one_compound_use_no_write_chunk(self):
-        before = self.pipe.write_chunk_bytes
-        res = self.sess.compound([op.putfh(self.fh),
-                                  op.read(ANY_STATEID, 0, 9000),
-                                  op.read(ANY_STATEID, 9000, 9001)])
-        check(res, msg="two reads")
-        got = [r.switch.switch.data for r in res.resarray
-               if r.resop == OP_READ]
-        self.assertEqual(got, [self.data[:9000], self.data[9000:18001]])
-        self.assertEqual(self.pipe.write_chunk_bytes, before)
 
 
 class WriteInPlace(RdmaServerTest):

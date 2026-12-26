@@ -199,16 +199,19 @@ class NFS4Client(rpc.Client, rpc.Server):
             # An RDMA transport can have the server place the data of a READ
             # straight into a buffer of ours.  Only with a single READ, so
             # that it is clear which result the data belongs to, and not with
-            # GSS, where a checksum or wrapping covers the data.
+            # GSS, where a checksum or wrapping covers the data.  The server
+            # fills the chunk with the first DDP-eligible result (RFC 8267
+            # section 6.4.1), so no READLINK may come before the READ.
             reads = [a for a in ops if a.argop == OP_READ]
-            if len(reads) == 1:
+            ddp = [a.argop for a in ops if a.argop in (OP_READ, OP_READLINK)]
+            if len(reads) == 1 and ddp[0] == OP_READ:
                 hints["read_size"] = reads[0].opread.count
             # The data of a WRITE left out of the call is sent from where the
             # caller has it
             if getattr(p, "detached", None) is not None:
                 hints["write_detached"] = p.detached
             # ... and how big a Reply chunk it needs for the rest
-            bound = reply_bound(ops, tag, len(reads) == 1)
+            bound = reply_bound(ops, tag, "read_size" in hints)
             if bound is not None:
                 hints["reply_size"] = bound
         return self.send_call(pipe, 1, p.get_buffer(), credinfo, **hints)

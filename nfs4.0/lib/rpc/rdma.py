@@ -74,6 +74,7 @@ def _load():
 
 
 _LOST = object()    # put in the inbox when the connection is gone
+_FAILED = object()  # put in the inbox when a call got no usable reply
 
 
 def _pipe():
@@ -98,6 +99,10 @@ def _pipe():
                     return
                 self._inbox.put(bytes(record))
 
+            def _fail(self, xid, error):
+                # nothing waits in _pending here: recv_record() raises it
+                self._inbox.put((_FAILED, error))
+
             def _connection_lost(self, reason):
                 transport.RdmaPipe._connection_lost(self, reason)
                 self._inbox.put((_LOST, reason))
@@ -110,7 +115,9 @@ class RdmaSocket(object):
     """What RPCClient uses of a socket, over an RPC-over-RDMA connection.
 
     Connects when made.  Failures are socket.error and timeouts are
-    socket.timeout, as RPCClient expects.
+    socket.timeout, as RPCClient expects.  A call the server answered with
+    RDMA_ERROR, or with a reply that can not be used, raises RdmaError:
+    sending it again would not help.
     """
 
     def __init__(self, sockaddr, timeout=None):
@@ -123,9 +130,13 @@ class RdmaSocket(object):
             self._pipe = pipe(sockaddr[:2], self._inbox)
         except _load().RdmaError as e:
             raise socket.error("RDMA connection failed: %s" % e)
+        if timeout is not None:
+            self._pipe.credit_timeout = timeout
 
     def settimeout(self, timeout):
         self._timeout = timeout
+        if timeout is not None:
+            self._pipe.credit_timeout = timeout
 
     def getsockname(self):
         """Our address on the way to the server (the one we would send
@@ -144,6 +155,8 @@ class RdmaSocket(object):
             raise socket.error(self._lost)
         try:
             self._pipe.push_record(data)
+        except _load().RPCTimeout as e:
+            raise socket.timeout("RDMA send timed out: %s" % e)
         except (_load().RdmaError, _load().RPCConnectionClosed) as e:
             raise socket.error("RDMA send failed: %s" % e)
 
@@ -157,6 +170,8 @@ class RdmaSocket(object):
         if isinstance(record, tuple) and record[0] is _LOST:
             self._lost = "RDMA connection lost: %s" % record[1]
             raise socket.error(self._lost)
+        if isinstance(record, tuple) and record[0] is _FAILED:
+            raise record[1]
         return record
 
     def close(self):

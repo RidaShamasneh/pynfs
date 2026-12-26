@@ -33,6 +33,28 @@ def packed_whole(ops, tag=b"tag"):
     return packer.get_buffer()
 
 
+class ReadHints(unittest.TestCase):
+    """The Write chunk goes to the first DDP-eligible result (RFC 8267)."""
+    def hints(self, *ops):
+        return hints_and_call([op.putfh(b"fh")] + list(ops))[0]
+
+    def read(self):
+        return op.read(ANY_STATEID, 0, 100000)
+
+    def test_a_single_read_gets_one(self):
+        self.assertEqual(self.hints(self.read())["read_size"], 100000)
+
+    def test_a_readlink_after_the_read_does_not_matter(self):
+        hints = self.hints(self.read(), op.readlink())
+        self.assertEqual(hints["read_size"], 100000)
+
+    def test_none_after_a_readlink(self):
+        hints = self.hints(op.readlink(), op.putfh(b"fh"), self.read())
+        self.assertNotIn("read_size", hints)
+        # so the READ data has to fit in the Reply chunk
+        self.assertGreater(hints["reply_size"], 100000)
+
+
 class WriteHints(unittest.TestCase):
     BIG = bytes(range(256)) * 200 + b"abc"               # 51203 bytes
     SMALL = b"s" * 3001

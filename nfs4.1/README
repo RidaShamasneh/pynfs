@@ -194,7 +194,8 @@ RPC over RDMA
       test_connections.py   extra connections and several sessions; leaks
       test_memory.py        little lockable memory (lowers RLIMIT_MEMLOCK
                             for the process)
-      test_failure.py       connection loss and credits, against
+      test_failure.py       connection loss, credits and unusable replies
+                            (also for the NFSv4.0 client), against
                             fakeserver.py, a fake server; needs
                             PYNFS_FAKE_ADDR, and is skipped without it
 

@@ -54,6 +54,9 @@ How messages travel:
     False and the verbs resources are freed.  There is no reconnect.  A peer
     that vanishes without any disconnect is only noticed by the next send
     failing; a call that merely times out leaves the connection alone.
+    It keeps its credit and its chunks, since the server may still answer it:
+    a call that can not get a credit within credit_timeout seconds fails with
+    RPCTimeout.
   * AUTH_NONE/AUTH_SYS are fine, GSS is untested.
 
 Usage:
@@ -66,9 +69,10 @@ import random
 import select
 import struct
 import threading
+import time
 
 from . import rdma_verbs as verbs
-from .rpc import RpcPipe, RPCConnectionClosed, log_t
+from .rpc import RpcPipe, RPCConnectionClosed, RPCTimeout, log_t
 
 RPCRDMA_VERSION = 1
 DEFAULT_PORT = 20049
@@ -87,6 +91,7 @@ POOL_BYTES = 4 * 1024 * 1024    # most memory idle pooled buffers pin
 SIZE_CLASS_STEP = 64 * 1024     # pooled buffers: powers of two up to this,
                                 # then multiples of it
 RESPONDER_RESOURCES = 16        # RDMA Reads the server may have outstanding
+CREDIT_TIMEOUT = 300    # how long a call waits to be sent, as listen() does
 RDMA_HDR = struct.Struct(">IIII")      # xid, vers, credits, proc
 
 # RFC 8797 connection private data: magic, version, flags, send size, recv
@@ -229,6 +234,7 @@ class RdmaPipe(RpcPipe):
             raise RdmaError("recv_slots must be larger than back_slots")
         self._credits = 1               # until the server tells us more
         self._credit_cv = threading.Condition()
+        self.credit_timeout = CREDIT_TIMEOUT
 
         self._reply_size = self._clamp_reply_size(reply_size)
         self._free_mrs = {}             # size -> idle Reply/Write chunk buffers
@@ -400,12 +406,13 @@ class RdmaPipe(RpcPipe):
                 raise RdmaError("callback reply does not fit inline")
             self._send(msg)
             return
+        deadline = time.monotonic() + self.credit_timeout
         with self._credit_cv:
-            while len(self._pending_calls) >= self._credits and \
-                    self._lost is None:
-                self._credit_cv.wait(1.0)
             self._check_alive()
             while True:
+                if len(self._pending_calls) >= self._credits:
+                    self._wait_for_reply(deadline)
+                    continue
                 # A Write chunk for the READ data, if it is worth it
                 write_mr = None
                 if read_size and WRITE_CHUNK_MIN < read_size <= cap:
@@ -433,8 +440,7 @@ class RdmaPipe(RpcPipe):
                     raise RdmaError("cannot register a %d byte Reply chunk "
                                     "(RLIMIT_MEMLOCK too low?)"
                                     % REPLY_CHUNK_SIZE)
-                self._credit_cv.wait(1.0)
-                self._check_alive()
+                self._wait_for_reply(deadline)  # then check the credit again
             call = _Call(reply_mr)
             call.write_mr = write_mr
             self._pending_calls[xid] = call
@@ -456,45 +462,50 @@ class RdmaPipe(RpcPipe):
                                 RDMA_MSG)
             tail = write_list + reply_chunk
             inline = hdr + struct.pack(">I", 0) + tail  # read list is empty
-            msg = None
-            if write_detached is not None:
-                position, payload = write_detached
-                whole = len(record) + len(payload) + (-len(payload)) % 4
-                if len(inline) + whole <= self._inline_send:
-                    record = _put_back(record, position, payload)
-                    msg = inline + record
-                else:
-                    msg = self._detached_in_place(call, xid, record, position,
-                                                  payload, tail)
-                    if msg is None:         # the call as it would have been
+            # Under _credit_cv, which _teardown() holds while it frees the
+            # PD: memory is never registered on a PD that is gone, and what is
+            # registered is in call.call_mr before teardown looks for it
+            with self._credit_cv:
+                self._check_alive()
+                msg = None
+                if write_detached is not None:
+                    position, payload = write_detached
+                    whole = len(record) + len(payload) + (-len(payload)) % 4
+                    if len(inline) + whole <= self._inline_send:
                         record = _put_back(record, position, payload)
-            elif len(inline) + len(record) <= self._inline_send:
-                msg = inline + record
-            if msg is None:
-                try:
+                        msg = inline + record
+                    else:
+                        msg = self._detached_in_place(
+                            call, xid, record, position, payload, tail)
+                        if msg is None:         # the call as it would have been
+                            record = _put_back(record, position, payload)
+                elif len(inline) + len(record) <= self._inline_send:
+                    msg = inline + record
+                if msg is None:
                     try:
-                        call.call_mr = self._chunk_mr(
-                            len(record), verbs.IBV_ACCESS_REMOTE_READ)
-                    except verbs.VerbsError:
-                        # idle pooled buffers may be what is using the memory
-                        if not self._reclaim_idle():
-                            raise
-                        call.call_mr = self._chunk_mr(
-                            len(record), verbs.IBV_ACCESS_REMOTE_READ)
-                except verbs.VerbsError as e:
-                    raise RdmaError("cannot register a %d byte call: %s"
-                                    % (len(record), e))
-                call.call_mr.write(record)
-                # one Read chunk (position 0 == the whole call) and nothing
-                # else inline
-                read_list = (struct.pack(">II", 1, 0) +
-                             _seg(call.call_mr.rkey, len(record),
-                                  call.call_mr.addr) + struct.pack(">I", 0))
-                hdr = RDMA_HDR.pack(xid, RPCRDMA_VERSION, self._fwd_slots,
-                                    RDMA_NOMSG)
-                msg = hdr + read_list + tail
-                if len(msg) > self._inline_send:
-                    raise RdmaError("transport header too large")
+                        try:
+                            call.call_mr = self._chunk_mr(
+                                len(record), verbs.IBV_ACCESS_REMOTE_READ)
+                        except verbs.VerbsError:
+                            # idle buffers may be what is using the memory
+                            if not self._reclaim_idle():
+                                raise
+                            call.call_mr = self._chunk_mr(
+                                len(record), verbs.IBV_ACCESS_REMOTE_READ)
+                    except verbs.VerbsError as e:
+                        raise RdmaError("cannot register a %d byte call: %s"
+                                        % (len(record), e))
+                    call.call_mr.write(record)
+                    # one Read chunk (position 0 == the whole call) and nothing
+                    # else inline
+                    read_list = (struct.pack(">II", 1, 0) +
+                                 _seg(call.call_mr.rkey, len(record),
+                                      call.call_mr.addr) + struct.pack(">I", 0))
+                    hdr = RDMA_HDR.pack(xid, RPCRDMA_VERSION, self._fwd_slots,
+                                        RDMA_NOMSG)
+                    msg = hdr + read_list + tail
+                    if len(msg) > self._inline_send:
+                        raise RdmaError("transport header too large")
             self._send(msg)
         except Exception:
             call = self._release(xid)
@@ -536,6 +547,16 @@ class RdmaPipe(RpcPipe):
         self.in_place_write_bytes += len(data)
         return msg
 
+    def _wait_for_reply(self, deadline):
+        """Wait, holding _credit_cv, for a call in flight to be answered."""
+        self._check_alive()
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise RPCTimeout("no credit or memory to send the call after "
+                             "%g seconds" % self.credit_timeout)
+        self._credit_cv.wait(min(1.0, left))
+        self._check_alive()
+
     def _check_alive(self):
         if self._lost is not None:
             raise RPCConnectionClosed("RDMA connection lost: %s" % self._lost)
@@ -567,11 +588,11 @@ class RdmaPipe(RpcPipe):
         with self._credit_cv:
             call = self._pending_calls.pop(xid, None)
             self._credit_cv.notify_all()
-        if call is None:
-            return None
-        if call.call_mr is not None:
-            call.call_mr.close()
-            call.call_mr = None
+            if call is None:
+                return None
+            if call.call_mr is not None:
+                call.call_mr.close()
+                call.call_mr = None
         return call
 
     # ---- events --------------------------------------------------------
@@ -690,6 +711,10 @@ class RdmaPipe(RpcPipe):
                 record = call.reply_mr.read(reply_len)
             else:
                 raise RdmaError("unexpected RPC-RDMA proc %d" % proc)
+        except Exception as e:
+            # the call is already released: nothing else will answer it
+            self._fail(xid, RdmaError("unusable reply: %s" % e))
+            raise
         finally:
             for mr in (call.reply_mr, call.write_mr):
                 if mr is not None:
@@ -754,18 +779,20 @@ class RdmaPipe(RpcPipe):
         # Senders check _lost under this lock, so none is using the send MR
         with self._send_lock:
             send_mr, self._send_mr = self._send_mr, None
+        # held until the PD is gone, see push_record()
         with self._credit_cv:
             calls = list(self._pending_calls.values())
             self._pending_calls.clear()
-        with self._lock:
-            idle_mrs = [mr for idle in self._free_mrs.values() for mr in idle]
-            self._free_mrs = {}
-        mrs = self._recv_mrs + [send_mr] + idle_mrs
-        for call in calls:
-            for mr in (call.reply_mr, call.call_mr, call.write_mr):
-                if mr is not None:
-                    mrs.append(mr)
-        self._free(mrs)
+            with self._lock:
+                idle_mrs = [mr for idle in self._free_mrs.values()
+                            for mr in idle]
+                self._free_mrs = {}
+            mrs = self._recv_mrs + [send_mr] + idle_mrs
+            for call in calls:
+                for mr in (call.reply_mr, call.call_mr, call.write_mr):
+                    if mr is not None:
+                        mrs.append(mr)
+            self._free(mrs)
 
     def _free(self, mrs=None):
         """MRs first, then the QP, the CQ, the PD and the CM id."""
