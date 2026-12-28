@@ -580,7 +580,7 @@ class SessionRecord(object):
             else:
                 do_prepare = True
             time.sleep(delay_time)
-        slot.inuse = False
+        # not freed here: finish_call() did, and another thread may have it now
         res = self.remove_seq_op(res)
         return res
 
